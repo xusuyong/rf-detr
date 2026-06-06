@@ -468,12 +468,164 @@ def _build_coco_api_from_samples(classes: list[str], dataset: Any) -> Any:
     return coco
 
 
+def _parse_ultralytics_yaml(data_file: str) -> dict:
+    """Parse an Ultralytics YOLO YAML file and return its contents."""
+    import yaml
+
+    with Path(data_file).open(encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected mapping in data file {data_file!r}, got {type(data).__name__}.")
+    return data
+
+
+def _resolve_ultralytics_label_path(images_rel_path: str) -> str:
+    """Derive the labels path from the images path by replacing ``images`` with ``labels``.
+
+    Examples:
+        >>> _resolve_ultralytics_label_path("images/train")
+        "labels/train"
+        >>> _resolve_ultralytics_label_path("train/images")
+        "train/labels"
+    """
+    parts = images_rel_path.split("/")
+    for i, part in enumerate(parts):
+        if part == "images":
+            parts[i] = "labels"
+            return "/".join(parts)
+    # Fallback: if no "images" segment found, assume labels are at same relative path
+    return images_rel_path
+
+
+ULTRALYTICS_SPLIT_MAP: dict[str, str] = {
+    "train": "train",
+    "val": "val",
+    "valid": "val",
+    "test": "test",
+}
+
+
+def build_from_ultralytics(image_set: str, args: Any, resolution: int) -> YoloDetection:
+    """Build a dataset from an Ultralytics YOLO YAML configuration.
+
+    The Ultralytics YAML format uses a ``path`` field for the dataset root and
+    relative paths for splits, e.g.:
+
+    .. code-block:: yaml
+
+        path: /path/to/dataset
+        train: images/train
+        val: images/val
+        test: images/test
+        names:
+          0: class1
+          1: class2
+
+    The labels directory is derived by replacing ``images`` with ``labels`` in
+    the relative path (e.g., ``images/train`` → ``labels/train``).
+
+    Args:
+        image_set: Dataset split to load. One of ``"train"``, ``"val"``, or
+            ``"test"``.
+        args: Argument namespace. The following attributes are consumed:
+            ``dataset_dir`` (directory containing the YAML file),
+            ``square_resize_div_64``, ``aug_config``, ``segmentation_head``,
+            ``multi_scale``, ``expanded_scales``, ``do_random_resize_via_padding``,
+            ``patch_size``, ``num_windows``.
+        resolution: Target square resolution in pixels.
+
+    Returns:
+        A :class:`YoloDetection` dataset instance ready for use with a
+        DataLoader.
+    """
+    root = Path(args.dataset_dir)
+    assert root.exists(), f"provided dataset_dir path {root} does not exist"
+
+    # Find the YAML file in dataset_dir (first .yaml or .yml)
+    yaml_files = sorted(f for f in root.iterdir() if f.suffix.lower() in (REQUIRED_YOLO_YAML_FILES + [".yaml"]))
+    if not yaml_files:
+        raise FileNotFoundError(f"No YAML file found in {root}.")
+    data_file = yaml_files[0]
+    ultralytics_cfg = _parse_ultralytics_yaml(str(data_file))
+
+    # Resolve data root from YAML path field
+    data_root = Path(ultralytics_cfg.get("path", root))
+
+    # Map image_set to the YAML key
+    split_key = ULTRALYTICS_SPLIT_MAP.get(image_set.split("_")[0])
+    if split_key is None:
+        raise ValueError(f"Unknown image_set {image_set!r}. Expected one of: train, val, test.")
+
+    if split_key not in ultralytics_cfg:
+        raise ValueError(f"Split {split_key!r} not found in {data_file}.")
+
+    images_rel_path = str(ultralytics_cfg[split_key])
+    labels_rel_path = _resolve_ultralytics_label_path(images_rel_path)
+
+    img_folder = data_root / images_rel_path
+    lb_folder = data_root / labels_rel_path
+
+    transforms: Any
+    square_resize_div_64 = getattr(args, "square_resize_div_64", False)
+    include_masks = getattr(args, "segmentation_head", False)
+    multi_scale = getattr(args, "multi_scale", False)
+    expanded_scales = getattr(args, "expanded_scales", None)
+    do_random_resize_via_padding = getattr(args, "do_random_resize_via_padding", False)
+    patch_size = getattr(args, "patch_size", None)
+    num_windows = getattr(args, "num_windows", None)
+    aug_config = getattr(args, "aug_config", None)
+    resolved_augmentation_backend = _resolve_runtime_augmentation_backend(getattr(args, "augmentation_backend", "cpu"))
+    gpu_postprocess = resolved_augmentation_backend != "cpu"
+
+    if square_resize_div_64:
+        transforms = make_coco_transforms_square_div_64(
+            image_set,
+            resolution,
+            multi_scale=multi_scale,
+            expanded_scales=expanded_scales,
+            skip_random_resize=not do_random_resize_via_padding,
+            patch_size=patch_size,
+            num_windows=num_windows,
+            aug_config=aug_config,
+            gpu_postprocess=gpu_postprocess,
+        )
+    else:
+        transforms = make_coco_transforms(
+            image_set,
+            resolution,
+            multi_scale=multi_scale,
+            expanded_scales=expanded_scales,
+            skip_random_resize=not do_random_resize_via_padding,
+            patch_size=patch_size,
+            num_windows=num_windows,
+            aug_config=aug_config,
+            gpu_postprocess=gpu_postprocess,
+        )
+
+    return YoloDetection(
+        img_folder=str(img_folder),
+        lb_folder=str(lb_folder),
+        data_file=str(data_file),
+        transforms=transforms,
+        include_masks=include_masks,
+    )
+
+
+def _has_valid_split(dataset_dir: str) -> bool:
+    """Check if dataset_dir has a ``valid`` or ``val`` split with images and labels."""
+    for split in ("valid", "val"):
+        if all(os.path.exists(os.path.join(dataset_dir, split, subdir)) for subdir in REQUIRED_DATA_SUBDIRS):
+            return True
+    return False
+
+
 def is_valid_yolo_dataset(dataset_dir: str) -> bool:
     """Checks if the specified dataset directory is in yolo format.
 
     We accept a dataset to be in yolo format if the following conditions are met:
     - The dataset_dir contains a data.yaml or data.yml file
-    - The dataset_dir contains "train" and "valid" subdirectories, each containing "images" and "labels" subdirectories
+    - The dataset_dir contains "train" and either "valid" or "val" subdirectories,
+      each containing "images" and "labels" subdirectories
     - The "test" subdirectory is optional
 
     Returns a boolean indicating whether the dataset is in correct yolo format.
@@ -481,15 +633,10 @@ def is_valid_yolo_dataset(dataset_dir: str) -> bool:
     contains_required_yolo_yaml = any(
         os.path.exists(os.path.join(dataset_dir, yaml_file)) for yaml_file in REQUIRED_YOLO_YAML_FILES
     )
-    contains_required_split_dirs = all(
-        os.path.exists(os.path.join(dataset_dir, split_dir)) for split_dir in REQUIRED_SPLIT_DIRS
+    contains_train_split = all(
+        os.path.exists(os.path.join(dataset_dir, "train", subdir)) for subdir in REQUIRED_DATA_SUBDIRS
     )
-    contains_required_data_subdirs = all(
-        os.path.exists(os.path.join(dataset_dir, split_dir, data_subdir))
-        for split_dir in REQUIRED_SPLIT_DIRS
-        for data_subdir in REQUIRED_DATA_SUBDIRS
-    )
-    return contains_required_yolo_yaml and contains_required_split_dirs and contains_required_data_subdirs
+    return contains_required_yolo_yaml and contains_train_split and _has_valid_split(dataset_dir)
 
 
 class ConvertYolo:

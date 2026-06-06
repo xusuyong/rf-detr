@@ -674,7 +674,7 @@ class TrainConfig(BaseConfig):
     keypoint_visible_loss_coef: float = 0
     keypoint_nll_loss_coef: float = 0
     keypoint_oks_sigmas: List[float] | None = None
-    dataset_file: Literal["coco", "o365", "roboflow", "yolo"] = "roboflow"
+    dataset_file: Literal["coco", "o365", "roboflow", "yolo", "ultralytics"] = "roboflow"
     square_resize_div_64: bool = True
     dataset_dir: Optional[PathLikeStr]
     output_dir: PathLikeStr = "output"

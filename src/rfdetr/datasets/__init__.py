@@ -22,7 +22,7 @@ from torch.utils.data import Dataset, Subset
 
 from rfdetr.datasets.coco import build_coco, build_roboflow_from_coco
 from rfdetr.datasets.o365 import build_o365
-from rfdetr.datasets.yolo import YoloDetection, build_roboflow_from_yolo
+from rfdetr.datasets.yolo import YoloDetection, build_from_ultralytics, build_roboflow_from_yolo
 
 
 def get_coco_api_from_dataset(dataset: Dataset[Any]) -> Optional[Any]:
@@ -104,4 +104,6 @@ def build_dataset(image_set: str, args: Any, resolution: int) -> Dataset[Any]:
                 "Use dataset_file='roboflow' or 'coco' with COCO keypoint annotations."
             )
         return build_roboflow_from_yolo(image_set, args, resolution)
+    if args.dataset_file == "ultralytics":
+        return build_from_ultralytics(image_set, args, resolution)
     raise ValueError(f"dataset {args.dataset_file} not supported")
